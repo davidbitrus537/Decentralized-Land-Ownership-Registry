@@ -9,6 +9,8 @@
 (define-constant ERR_PENDING_TRANSFER_EXISTS (err u107))
 (define-constant ERR_NO_PENDING_TRANSFER (err u108))
 (define-constant ERR_INVALID_TRANSFER (err u109))
+(define-constant ERR_INVALID_PRICE (err u110))
+(define-constant ERR_PRICE_HISTORY_FULL (err u111))
 
 (define-map land-registry
   { land-id: uint }
@@ -87,17 +89,24 @@
   )
 )
 
+(define-private (filter-land-from-list (land-list (list 100 uint)) (target-id uint))
+  (fold filter-land-helper land-list { target: target-id, result: (list) })
+)
+
+(define-private (filter-land-helper (id uint) (acc { target: uint, result: (list 100 uint) }))
+  (if (is-eq id (get target acc))
+    acc
+    (merge acc { result: (unwrap-panic (as-max-len? (append (get result acc) id) u100)) })
+  )
+)
+
 (define-private (remove-land-from-owner (owner principal) (land-id uint))
   (let ((current-lands (get land-ids (get-owner-lands owner))))
     (map-set owner-lands
       { owner: owner }
-      { land-ids: (filter is-not-target-land current-lands) }
+      { land-ids: (get result (filter-land-from-list current-lands land-id)) }
     )
   )
-)
-
-(define-private (is-not-target-land (id uint))
-  (not (is-eq id (var-get next-land-id)))
 )
 
 (define-public (register-land 
@@ -207,6 +216,108 @@
   (let ((transfer-info (unwrap! (get-pending-transfer land-id) ERR_NO_PENDING_TRANSFER)))
     (asserts! (>= stacks-block-height (get expires-block transfer-info)) ERR_INVALID_TRANSFER)
     (map-delete land-transfers { land-id: land-id })
+    (ok true)
+  )
+)
+
+
+(define-map land-valuations
+  { land-id: uint }
+  { 
+    current-value: uint,
+    last-sale-price: uint,
+    last-sale-block: uint,
+    appraisal-block: uint
+  }
+)
+
+(define-map price-history
+  { land-id: uint, sale-index: uint }
+  {
+    price: uint,
+    block: uint,
+    buyer: principal,
+    seller: principal
+  }
+)
+
+(define-map land-sale-count
+  { land-id: uint }
+  { count: uint }
+)
+
+(define-read-only (get-land-valuation (land-id uint))
+  (map-get? land-valuations { land-id: land-id })
+)
+
+(define-read-only (get-price-history (land-id uint) (sale-index uint))
+  (map-get? price-history { land-id: land-id, sale-index: sale-index })
+)
+
+(define-read-only (get-sale-count (land-id uint))
+  (default-to { count: u0 } (map-get? land-sale-count { land-id: land-id }))
+)
+
+(define-read-only (get-latest-sale-price (land-id uint))
+  (let ((sale-count (get count (get-sale-count land-id))))
+    (if (is-eq sale-count u0)
+      (ok u0)
+      (match (get-price-history land-id (- sale-count u1))
+        history (ok (get price history))
+        (ok u0)
+      )
+    )
+  )
+)
+
+(define-public (record-sale-price (land-id uint) (sale-price uint))
+  (let (
+    (land-info (unwrap! (get-land-info land-id) ERR_LAND_NOT_FOUND))
+    (sale-count (get count (get-sale-count land-id)))
+  )
+    (asserts! (is-eq (get owner land-info) tx-sender) ERR_NOT_OWNER)
+    (asserts! (> sale-price u0) ERR_INVALID_PRICE)
+    (asserts! (< sale-count u10) ERR_PRICE_HISTORY_FULL)
+    (map-set price-history
+      { land-id: land-id, sale-index: sale-count }
+      {
+        price: sale-price,
+        block: stacks-block-height,
+        buyer: tx-sender,
+        seller: tx-sender
+      }
+    )
+    (map-set land-sale-count
+      { land-id: land-id }
+      { count: (+ sale-count u1) }
+    )
+    (map-set land-valuations
+      { land-id: land-id }
+      {
+        current-value: sale-price,
+        last-sale-price: sale-price,
+        last-sale-block: stacks-block-height,
+        appraisal-block: stacks-block-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-land-valuation (land-id uint) (new-value uint))
+  (let ((land-info (unwrap! (get-land-info land-id) ERR_LAND_NOT_FOUND)))
+    (asserts! (is-eq (get owner land-info) tx-sender) ERR_NOT_OWNER)
+    (asserts! (> new-value u0) ERR_INVALID_PRICE)
+    (map-set land-valuations
+      { land-id: land-id }
+      (merge 
+        (default-to 
+          { current-value: new-value, last-sale-price: u0, last-sale-block: u0, appraisal-block: stacks-block-height }
+          (get-land-valuation land-id)
+        )
+        { current-value: new-value, appraisal-block: stacks-block-height }
+      )
+    )
     (ok true)
   )
 )
